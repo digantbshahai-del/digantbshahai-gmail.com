@@ -1,30 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import type { User } from 'firebase/auth';
+import { useMemo, useState } from 'react';
 import {
   CheckCircle2,
   Download,
   ExternalLink,
   FileSpreadsheet,
-  LogOut,
   Plus,
   RefreshCw,
   Search,
+  Trash2,
 } from 'lucide-react';
-import { googleSignIn, initAuth, logout } from './auth';
 import { AddRoleModal } from './components/AddRoleModal';
-import { ExportSheetModal } from './components/ExportSheetModal';
+import { ExportExcelModal } from './components/ExportExcelModal';
 import { ResearchTable, type SortField } from './components/ResearchTable';
-import { SignedOutLanding } from './components/SignedOutLanding';
 import type {
-  ExportSheetResponse,
+  ExportedWorkbook,
   FinanceRole,
   GroundedSource,
   ResearchResponse,
-  SavedSheet,
   SourceType,
 } from './types';
 
-type ActiveView = 'research' | 'standouts' | 'sheets' | 'sources';
+type ActiveView = 'research' | 'standouts' | 'exports' | 'sources';
 
 const ROLE_FOCUS_OPTIONS = [
   'All Senior Finance',
@@ -55,13 +51,34 @@ const SOURCE_FILTERS: Array<'All' | SourceType> = [
   'Job Portal',
 ];
 
-function getDefaultSheetTitle(): string {
+const EXPORTS_STORAGE_KEY = 'finexec_mumbai_excel_exports';
+
+function getDefaultWorkbookTitle(): string {
   const now = new Date();
   const monthYear = now.toLocaleString('en-US', {
     month: 'long',
     year: 'numeric',
   });
   return `Mumbai Senior Finance Roles - ${monthYear}`;
+}
+
+function loadExportHistory(): ExportedWorkbook[] {
+  try {
+    const raw = window.localStorage.getItem(EXPORTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ExportedWorkbook[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function persistExportHistory(items: ExportedWorkbook[]) {
+  try {
+    window.localStorage.setItem(EXPORTS_STORAGE_KEY, JSON.stringify(items.slice(0, 20)));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 function downloadCsv(roles: FinanceRole[], title: string) {
@@ -98,57 +115,14 @@ function downloadCsv(roles: FinanceRole[], title: string) {
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
-  link.download = `${title.replace(/[^a-zA-Z0-9\- ]/g, '').trim() || 'mumbai-finance-roles'}.csv`;
+  link.download = `${title.replace(/[^a-zA-Z0-9\-_ ]/g, '').trim() || 'mumbai-finance-roles'}.csv`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(url);
 }
 
-const LOCAL_SHEETS_STORAGE_KEY = 'finexec_mumbai_saved_sheets';
-
-function loadLocalSheets(): SavedSheet[] {
-  try {
-    const raw = window.localStorage.getItem(LOCAL_SHEETS_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as SavedSheet[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveLocalSheet(sheet: SavedSheet): SavedSheet[] {
-  const existing = loadLocalSheets().filter((s) => s.id !== sheet.id);
-  const next = [sheet, ...existing].slice(0, 50);
-  try {
-    window.localStorage.setItem(LOCAL_SHEETS_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Ignore storage quota errors
-  }
-  return next;
-}
-
-function mergeSheets(driveFiles: SavedSheet[], localFiles: SavedSheet[]): SavedSheet[] {
-  const map = new Map<string, SavedSheet>();
-  for (const s of [...driveFiles, ...localFiles]) {
-    if (s.id && !map.has(s.id)) {
-      map.set(s.id, s);
-    }
-  }
-  return Array.from(map.values()).sort((a, b) =>
-    (b.modifiedTime || b.createdTime || '').localeCompare(a.modifiedTime || a.createdTime || '')
-  );
-}
-
 export default function App() {
-  const [isCheckingAuth, setIsCheckingAuth] = useState(true);
-  const [needsAuth, setNeedsAuth] = useState(true);
-  const [user, setUser] = useState<User | null>(null);
-  const [token, setToken] = useState<string | null>(null);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-
   const [activeView, setActiveView] = useState<ActiveView>('research');
 
   // Research controls
@@ -172,112 +146,18 @@ export default function App() {
   const [isSearching, setIsSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
 
-  // Google Sheets state
+  // Excel export state
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
-  const [exportActivationUrl, setExportActivationUrl] = useState<string | null>(null);
-  const [lastExport, setLastExport] = useState<ExportSheetResponse | null>(null);
-
-  const [savedSheets, setSavedSheets] = useState<SavedSheet[]>(() => loadLocalSheets());
-  const [isLoadingSheets, setIsLoadingSheets] = useState(false);
-  const [sheetsError, setSheetsError] = useState<string | null>(null);
-  const [driveNotice, setDriveNotice] = useState<{
-    message: string;
-    activationUrl?: string;
-  } | null>(null);
+  const [lastExport, setLastExport] = useState<ExportedWorkbook | null>(null);
+  const [exportHistory, setExportHistory] = useState<ExportedWorkbook[]>(() =>
+    loadExportHistory()
+  );
 
   const [isAddRoleOpen, setIsAddRoleOpen] = useState(false);
 
-  const defaultSheetTitle = useMemo(() => getDefaultSheetTitle(), []);
-
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (signedInUser, accessToken) => {
-        setUser(signedInUser);
-        setToken(accessToken);
-        setNeedsAuth(false);
-        setIsCheckingAuth(false);
-      },
-      () => {
-        setUser(null);
-        setToken(null);
-        setNeedsAuth(true);
-        setIsCheckingAuth(false);
-      }
-    );
-    return unsubscribe;
-  }, []);
-
-  const fetchSavedSheets = useCallback(async (accessToken: string) => {
-    setIsLoadingSheets(true);
-    setSheetsError(null);
-    setDriveNotice(null);
-    const localFiles = loadLocalSheets();
-    try {
-      const res = await fetch('/api/research/sheets', {
-        headers: { Authorization: `Bearer ${accessToken}` },
-      });
-      if (res.status === 401) {
-        setNeedsAuth(true);
-        setToken(null);
-        setAuthNotice('Your Google session expired. Please sign in again to access Drive.');
-        return;
-      }
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Could not load saved spreadsheets.');
-      }
-      if (data.serviceDisabled) {
-        setSavedSheets(localFiles);
-        setDriveNotice({
-          message:
-            data.warning ||
-            'Google Drive sync is disabled for this Cloud project. Sheets created on this device still appear below.',
-          activationUrl: data.activationUrl,
-        });
-        return;
-      }
-      const driveFiles = Array.isArray(data.files) ? (data.files as SavedSheet[]) : [];
-      setSavedSheets(mergeSheets(driveFiles, localFiles));
-    } catch (err) {
-      setSavedSheets(localFiles);
-      setSheetsError(err instanceof Error ? err.message : 'Could not load saved spreadsheets.');
-    } finally {
-      setIsLoadingSheets(false);
-    }
-  }, []);
-
-  const handleLogin = async () => {
-    setIsLoggingIn(true);
-    setAuthNotice(null);
-    try {
-      const result = await googleSignIn();
-      if (result) {
-        setUser(result.user);
-        setToken(result.accessToken);
-        setNeedsAuth(false);
-        fetchSavedSheets(result.accessToken);
-      }
-    } catch (err) {
-      console.error('Sign-in failed:', err);
-      setAuthNotice(
-        'Sign-in was cancelled or blocked. Please allow pop-ups and try again.'
-      );
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    await logout();
-    setUser(null);
-    setToken(null);
-    setNeedsAuth(true);
-    setLastExport(null);
-    setDriveNotice(null);
-    setSheetsError(null);
-  };
+  const defaultWorkbookTitle = useMemo(() => getDefaultWorkbookTitle(), []);
 
   const handleRunSearch = async () => {
     setIsSearching(true);
@@ -315,63 +195,82 @@ export default function App() {
     [roles, selectedIds]
   );
 
-  const handleConfirmExport = async (sheetTitle: string) => {
-    if (!token) {
-      setNeedsAuth(true);
-      setAuthNotice('Please sign in again to create your Google Sheet.');
-      return;
-    }
+  const downloadExcelWorkbook = async (
+    title: string,
+    rolesToExport: FinanceRole[],
+    recordInHistory = true
+  ) => {
     setIsExporting(true);
     setExportError(null);
-    setExportActivationUrl(null);
     try {
-      const res = await fetch('/api/research/export-sheet', {
+      const res = await fetch('/api/research/export-excel', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${token}`,
-        },
-        body: JSON.stringify({
-          title: sheetTitle,
-          roles: selectedRoles,
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title, roles: rolesToExport }),
       });
-      if (res.status === 401) {
-        setIsExportModalOpen(false);
-        setNeedsAuth(true);
-        setToken(null);
-        setAuthNotice('Your Google session expired. Please sign in again and retry export.');
-        return;
-      }
-      const data = await res.json();
+
       if (!res.ok) {
-        if (data.activationUrl) {
-          setExportActivationUrl(data.activationUrl);
+        let message = 'Failed to generate Excel workbook.';
+        try {
+          const errData = await res.json();
+          if (errData?.error) message = errData.error;
+        } catch {
+          // Use default message
         }
-        throw new Error(data.error || 'Failed to create Google Sheet.');
+        throw new Error(message);
       }
-      const exported = data as ExportSheetResponse;
-      setLastExport(exported);
-      const nowIso = new Date().toISOString();
-      const updatedLocal = saveLocalSheet({
-        id: exported.spreadsheetId,
-        name: exported.title,
-        webViewLink: exported.spreadsheetUrl,
-        createdTime: nowIso,
-        modifiedTime: nowIso,
-      });
-      setSavedSheets((prev) => mergeSheets(prev, updatedLocal));
+
+      const blob = await res.blob();
+      const safeName = `${
+        title.replace(/[^a-zA-Z0-9\-_ ]/g, '').trim() || defaultWorkbookTitle
+      }.xlsx`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = safeName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      if (recordInHistory) {
+        const record: ExportedWorkbook = {
+          id: `xlsx-${Date.now()}`,
+          title,
+          filename: safeName,
+          exportedAt: new Date().toISOString(),
+          rowCount: rolesToExport.length,
+          summary: {
+            companyWebsite: rolesToExport.filter((r) => r.sourceType === 'Company Website').length,
+            executiveSearchFirm: rolesToExport.filter(
+              (r) => r.sourceType === 'Executive Search Firm'
+            ).length,
+            jobPortal: rolesToExport.filter((r) => r.sourceType === 'Job Portal').length,
+          },
+          roles: rolesToExport,
+        };
+        setLastExport(record);
+        setExportHistory((prev) => {
+          const next = [record, ...prev].slice(0, 20);
+          persistExportHistory(next);
+          return next;
+        });
+      }
       setIsExportModalOpen(false);
-      // Only refresh from Drive if Drive API was not already known to be disabled
-      if (!driveNotice) {
-        fetchSavedSheets(token);
-      }
     } catch (err) {
       setIsExportModalOpen(false);
-      setExportError(err instanceof Error ? err.message : 'Failed to create Google Sheet.');
+      setExportError(err instanceof Error ? err.message : 'Failed to generate Excel workbook.');
     } finally {
       setIsExporting(false);
     }
+  };
+
+  const handleRemoveExportHistory = (id: string) => {
+    setExportHistory((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      persistExportHistory(next);
+      return next;
+    });
   };
 
   const filteredAndSortedRoles = useMemo(() => {
@@ -463,24 +362,6 @@ export default function App() {
     setSelectedIds((prev) => new Set([role.id, ...prev]));
   };
 
-  if (isCheckingAuth) {
-    return (
-      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center">
-        <p className="text-sm text-[#475569]">Checking session...</p>
-      </div>
-    );
-  }
-
-  if (needsAuth) {
-    return (
-      <SignedOutLanding
-        onSignIn={handleLogin}
-        isSigningIn={isLoggingIn}
-        notice={authNotice}
-      />
-    );
-  }
-
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] flex flex-col">
       {/* Strict 3-zone Top Bar Contract */}
@@ -502,17 +383,14 @@ export default function App() {
               [
                 ['research', 'Research Desk'],
                 ['standouts', 'Standouts'],
-                ['sheets', 'Saved Sheets'],
+                ['exports', 'Excel Exports'],
                 ['sources', 'Sources'],
               ] as const
             ).map(([view, label]) => (
               <button
                 key={view}
                 type="button"
-                onClick={() => {
-                  setActiveView(view);
-                  if (view === 'sheets' && token) fetchSavedSheets(token);
-                }}
+                onClick={() => setActiveView(view)}
                 className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b-2 ${
                   activeView === view
                     ? 'text-[#0F172A] font-semibold border-[#0F172A]'
@@ -531,11 +409,11 @@ export default function App() {
                 setExportError(null);
                 setIsExportModalOpen(true);
               }}
-              disabled={selectedRoles.length === 0}
-              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#0F172A] rounded-md hover:bg-[#1E293B] transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+              disabled={selectedRoles.length === 0 || isExporting}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-[#166534] rounded-md hover:bg-[#14532D] transition-colors disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
             >
               <FileSpreadsheet className="w-3.5 h-3.5" />
-              <span>Export to Sheet</span>
+              <span>Export Excel</span>
             </button>
           </div>
         </div>
@@ -548,17 +426,14 @@ export default function App() {
             [
               ['research', 'Research Desk'],
               ['standouts', 'Standouts'],
-              ['sheets', 'Saved Sheets'],
+              ['exports', 'Excel Exports'],
               ['sources', 'Sources'],
             ] as const
           ).map(([view, label]) => (
             <button
               key={view}
               type="button"
-              onClick={() => {
-                setActiveView(view);
-                if (view === 'sheets' && token) fetchSavedSheets(token);
-              }}
+              onClick={() => setActiveView(view)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap shrink-0 ${
                 activeView === view
                   ? 'bg-[#0F172A] text-white'
@@ -570,7 +445,7 @@ export default function App() {
           ))}
         </div>
 
-        {/* Workspace sub-header & account strip */}
+        {/* Workspace heading */}
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-5 border-b border-[#E2E8F0]">
           <div>
             <p className="text-xs font-mono text-[#64748B]">
@@ -582,74 +457,54 @@ export default function App() {
             <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-[#0F172A]">
               {activeView === 'research' && 'Mumbai Senior Finance Research Desk'}
               {activeView === 'standouts' && 'Top 3 Standout Leadership Roles'}
-              {activeView === 'sheets' && 'Saved Google Sheets'}
+              {activeView === 'exports' && 'Downloaded Excel Workbooks'}
               {activeView === 'sources' && 'Grounded Web Citations'}
             </h1>
           </div>
-
-          <div className="flex flex-wrap items-center gap-3 text-xs text-[#64748B]">
-            <span className="truncate max-w-[220px]">{user?.email}</span>
-            <span aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="inline-flex items-center gap-1 text-[#475569] hover:text-[#0F172A] font-medium whitespace-nowrap"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              <span>Sign out</span>
-            </button>
-          </div>
+          <p className="text-xs text-[#64748B]">
+            10-column Excel (.xlsx) workbook with live COUNTIF summary tab
+          </p>
         </div>
 
-        {/* Newly created Google Sheet success banner */}
+        {/* Export success banner */}
         {lastExport && (
           <div className="bg-white border border-[#BBF7D0] rounded-lg px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-[#16A34A] mt-0.5 shrink-0" />
               <div>
                 <p className="text-sm font-semibold text-[#0F172A]">
-                  Created spreadsheet: {lastExport.title}
+                  Downloaded {lastExport.filename}
                 </p>
                 <p className="mt-0.5 text-xs text-[#475569] font-mono tabular-nums">
-                  {lastExport.rowCount} roles written · Company Website: {lastExport.summary.companyWebsite} ·
-                  Executive Search Firm: {lastExport.summary.executiveSearchFirm} · Job Portal:{' '}
+                  {lastExport.rowCount} roles exported · Company Website:{' '}
+                  {lastExport.summary.companyWebsite} · Executive Search Firm:{' '}
+                  {lastExport.summary.executiveSearchFirm} · Job Portal:{' '}
                   {lastExport.summary.jobPortal}
                 </p>
               </div>
             </div>
-            <a
-              href={lastExport.spreadsheetUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#16A34A] rounded-md hover:bg-[#15803D] transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => downloadExcelWorkbook(lastExport.title, lastExport.roles, false)}
+              disabled={isExporting}
+              className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-[#166534] rounded-md hover:bg-[#14532D] transition-colors whitespace-nowrap shrink-0"
             >
-              <span>Open Google Sheet</span>
-              <ExternalLink className="w-3.5 h-3.5" />
-            </a>
+              <Download className="w-3.5 h-3.5" />
+              <span>Download again</span>
+            </button>
           </div>
         )}
 
         {exportError && (
           <div
             role="alert"
-            className="px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+            className="px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md"
           >
-            <span>{exportError}</span>
-            {exportActivationUrl && (
-              <a
-                href={exportActivationUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#991B1B] underline whitespace-nowrap shrink-0"
-              >
-                <span>Enable in Google Cloud</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-            )}
+            {exportError}
           </div>
         )}
 
-        {/* KPI strip (single hairline-divided row, tabular numerals) */}
+        {/* KPI strip */}
         <div className="bg-white border border-[#E2E8F0] rounded-lg grid grid-cols-2 lg:grid-cols-5 divide-y lg:divide-y-0 lg:divide-x divide-[#E2E8F0]">
           <div className="px-5 py-4">
             <p className="text-xs text-[#64748B]">Verified Roles</p>
@@ -687,7 +542,6 @@ export default function App() {
         {/* RESEARCH DESK VIEW */}
         {activeView === 'research' && (
           <div className="space-y-4">
-            {/* Search & filter toolbar */}
             <div className="bg-white border border-[#E2E8F0] rounded-lg p-4 space-y-3">
               <div className="flex flex-col xl:flex-row xl:items-center gap-3">
                 <div className="flex flex-wrap items-center gap-3 flex-1">
@@ -739,7 +593,7 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => downloadCsv(selectedRoles, defaultSheetTitle)}
+                    onClick={() => downloadCsv(selectedRoles, defaultWorkbookTitle)}
                     disabled={selectedRoles.length === 0}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium text-[#334155] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC] transition-colors disabled:opacity-45 whitespace-nowrap shrink-0"
                   >
@@ -821,12 +675,13 @@ export default function App() {
             ) : roles.length === 0 ? (
               <div className="bg-white border border-[#E2E8F0] rounded-lg px-6 py-16 text-center">
                 <h2 className="font-display text-lg font-semibold text-[#0F172A]">
-                  Ready to search Mumbai senior finance openings
+                  Search Mumbai senior finance openings
                 </h2>
                 <p className="mt-2 text-sm text-[#475569] max-w-xl mx-auto leading-relaxed">
-                  Click below to run three parallel live web searches covering company career
-                  portals, executive search firms, and job portals for the last 30 days. Every link
-                  is cross-checked against live search citations and deduplicated before export.
+                  Run three parallel live web searches across company career portals, executive
+                  search firms, and job portals for CFO, Head of Finance, VP Finance, Finance
+                  Director, and Financial Controller roles posted within the last 30 days. Export
+                  results directly as a formatted Excel (.xlsx) workbook.
                 </p>
                 <div className="mt-6 flex items-center justify-center gap-3">
                   <button
@@ -947,98 +802,66 @@ export default function App() {
           </div>
         )}
 
-        {/* SAVED SHEETS VIEW */}
-        {activeView === 'sheets' && (
+        {/* EXCEL EXPORTS HISTORY VIEW */}
+        {activeView === 'exports' && (
           <div className="bg-white border border-[#E2E8F0] rounded-lg overflow-hidden">
-            <div className="px-5 py-4 border-b border-[#E2E8F0] flex items-center justify-between gap-4">
-              <div>
-                <h2 className="font-display text-sm font-semibold text-[#0F172A]">
-                  Spreadsheets created in your Google Drive
-                </h2>
-                <p className="text-xs text-[#64748B]">
-                  Scoped strictly to Google Sheets created or opened via this app.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => token && fetchSavedSheets(token)}
-                disabled={isLoadingSheets}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[#334155] bg-white border border-[#CBD5E1] rounded-md hover:bg-[#F8FAFC]"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${isLoadingSheets ? 'animate-spin' : ''}`} />
-                <span>Refresh</span>
-              </button>
+            <div className="px-5 py-4 border-b border-[#E2E8F0]">
+              <h2 className="font-display text-sm font-semibold text-[#0F172A]">
+                Recent Excel (.xlsx) downloads on this device
+              </h2>
+              <p className="text-xs text-[#64748B]">
+                Each saved entry keeps a snapshot so you can re-download the formatted workbook
+                anytime.
+              </p>
             </div>
 
-            {driveNotice && (
-              <div className="m-5 px-4 py-3 text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                <span>{driveNotice.message}</span>
-                {driveNotice.activationUrl && (
-                  <a
-                    href={driveNotice.activationUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-semibold text-[#92400E] underline whitespace-nowrap shrink-0"
-                  >
-                    <span>Enable Google Drive API</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                )}
-              </div>
-            )}
-
-            {sheetsError && (
-              <div className="m-5 px-4 py-3 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded">
-                {sheetsError}
-              </div>
-            )}
-
-            {isLoadingSheets ? (
-              <div className="divide-y divide-[#F1F5F9]">
-                {Array.from({ length: 3 }).map((_, i) => (
-                  <div key={i} className="px-5 py-4 flex items-center justify-between animate-pulse">
-                    <div className="h-4 bg-[#E2E8F0] rounded w-1/3" />
-                    <div className="h-4 bg-[#F1F5F9] rounded w-24" />
-                  </div>
-                ))}
-              </div>
-            ) : savedSheets.length === 0 ? (
+            {exportHistory.length === 0 ? (
               <div className="px-6 py-12 text-center">
-                <p className="text-sm text-[#475569]">
-                  No spreadsheets have been created with this app yet.
-                </p>
+                <p className="text-sm text-[#475569]">No Excel workbooks exported yet.</p>
                 <p className="mt-1 text-xs text-[#64748B]">
-                  Run a search on the Research Desk and click &quot;Export to Sheet&quot; to create
+                  Run a search on the Research Desk and click &quot;Export Excel&quot; to download
                   your first report.
                 </p>
               </div>
             ) : (
               <div className="divide-y divide-[#F1F5F9]">
-                {savedSheets.map((sheet) => (
+                {exportHistory.map((item) => (
                   <div
-                    key={sheet.id}
+                    key={item.id}
                     className="px-5 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-[#F8FAFC] transition-colors"
                   >
-                    <div className="flex items-center gap-3 min-w-0">
-                      <FileSpreadsheet className="w-4 h-4 text-[#16A34A] shrink-0" />
+                    <div className="flex items-start gap-3 min-w-0">
+                      <FileSpreadsheet className="w-4 h-4 text-[#166534] mt-0.5 shrink-0" />
                       <div className="min-w-0">
-                        <p className="text-sm font-medium text-[#0F172A] truncate">{sheet.name}</p>
-                        {sheet.modifiedTime && (
-                          <p className="text-xs font-mono text-[#64748B] tabular-nums">
-                            Modified {new Date(sheet.modifiedTime).toLocaleDateString()}
-                          </p>
-                        )}
+                        <p className="text-sm font-medium text-[#0F172A] truncate">
+                          {item.filename}
+                        </p>
+                        <p className="text-xs font-mono text-[#64748B] tabular-nums">
+                          {new Date(item.exportedAt).toLocaleString()} · {item.rowCount} roles ·
+                          Company: {item.summary.companyWebsite} · Search:{' '}
+                          {item.summary.executiveSearchFirm} · Portal: {item.summary.jobPortal}
+                        </p>
                       </div>
                     </div>
-                    <a
-                      href={sheet.webViewLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs font-semibold text-[#1E3A8A] hover:underline whitespace-nowrap shrink-0"
-                    >
-                      <span>Open in Sheets</span>
-                      <ExternalLink className="w-3 h-3" />
-                    </a>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => downloadExcelWorkbook(item.title, item.roles, false)}
+                        disabled={isExporting}
+                        className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#166534] hover:underline whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Download .xlsx</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveExportHistory(item.id)}
+                        className="p-1 text-[#94A3B8] hover:text-[#DC2626] transition-colors rounded"
+                        aria-label={`Remove ${item.filename} from history`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1093,13 +916,13 @@ export default function App() {
         )}
       </main>
 
-      <ExportSheetModal
+      <ExportExcelModal
         isOpen={isExportModalOpen}
-        defaultTitle={defaultSheetTitle}
+        defaultTitle={defaultWorkbookTitle}
         roles={selectedRoles}
         isExporting={isExporting}
         onClose={() => setIsExportModalOpen(false)}
-        onConfirm={handleConfirmExport}
+        onConfirm={(title) => downloadExcelWorkbook(title, selectedRoles, true)}
       />
 
       <AddRoleModal

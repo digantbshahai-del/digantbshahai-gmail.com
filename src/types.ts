@@ -47,24 +47,18 @@ export interface ResearchResponse {
   warnings: string[];
 }
 
-export interface SavedSheet {
+export interface ExportedWorkbook {
   id: string;
-  name: string;
-  webViewLink: string;
-  createdTime?: string;
-  modifiedTime?: string;
-}
-
-export interface ExportSheetResponse {
-  spreadsheetId: string;
-  spreadsheetUrl: string;
   title: string;
+  filename: string;
+  exportedAt: string;
   rowCount: number;
   summary: {
     companyWebsite: number;
     executiveSearchFirm: number;
     jobPortal: number;
   };
+  roles: FinanceRole[];
 }
 
 export type ResearchSearchParams = {

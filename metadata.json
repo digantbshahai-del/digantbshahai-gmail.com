@@ -1,6 +1,6 @@
 {
   "name": "FinExec Mumbai",
-  "description": "Executive recruitment research desk for senior finance leadership roles in Mumbai with live web search grounding and direct Google Sheets export.",
+  "description": "Executive recruitment research desk for senior finance leadership roles in Mumbai with live web search grounding and formatted Excel (.xlsx) export.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -2,15 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import {
-  createAndFormatSpreadsheet,
-  executeResearchSearch,
-  extractBearerToken,
-  getDefaultSheetTitle,
-  getTodayIso,
-  listSavedDriveSheets,
-  type ParsedGoogleApiError,
-} from './lib/research.ts';
+import { generateExcelWorkbookBuffer } from './lib/excel.ts';
+import { executeResearchSearch, getTodayIso } from './lib/research.ts';
 import type { FinanceRole } from './src/types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -43,61 +36,28 @@ async function startServer() {
     }
   });
 
-  app.post('/api/research/export-sheet', async (req, res) => {
-    const accessToken = extractBearerToken(req.headers.authorization);
-    if (!accessToken) {
-      res.status(401).json({ error: 'Missing Google sign-in token. Please sign in again.' });
-      return;
-    }
-
+  app.post('/api/research/export-excel', async (req, res) => {
     const roles = Array.isArray(req.body?.roles) ? (req.body.roles as FinanceRole[]) : [];
     if (roles.length === 0) {
-      res.status(400).json({ error: 'Select at least one role to export to Google Sheets.' });
+      res.status(400).json({ error: 'Select at least one role to export to Excel.' });
       return;
     }
 
-    const title =
-      typeof req.body?.title === 'string' && req.body.title.trim()
-        ? req.body.title.trim().slice(0, 120)
-        : getDefaultSheetTitle();
-
     try {
-      const exported = await createAndFormatSpreadsheet({
-        accessToken,
-        title,
+      const { buffer, filename } = await generateExcelWorkbookBuffer({
+        title: typeof req.body?.title === 'string' ? req.body.title : undefined,
         roles,
       });
-      res.json(exported);
-    } catch (err) {
-      const typed = err as Error & Partial<ParsedGoogleApiError>;
-      const status =
-        typed.status === 401
-          ? 401
-          : typed.status && typed.status >= 400 && typed.status < 600
-            ? typed.status
-            : 500;
-      res.status(status).json({
-        error: typed.message || 'Failed to create Google Sheet.',
-        serviceDisabled: typed.serviceDisabled || false,
-        activationUrl: typed.activationUrl,
-      });
-    }
-  });
 
-  app.get('/api/research/sheets', async (req, res) => {
-    const accessToken = extractBearerToken(req.headers.authorization);
-    if (!accessToken) {
-      res.status(401).json({ error: 'Unauthorized' });
-      return;
-    }
-
-    try {
-      const result = await listSavedDriveSheets(accessToken);
-      res.json(result);
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.status(200).send(Buffer.from(buffer));
     } catch (err) {
-      const status = (err as Error & { status?: number }).status || 500;
-      const message = err instanceof Error ? err.message : 'Failed to load saved sheets.';
-      res.status(status).json({ error: message });
+      const message = err instanceof Error ? err.message : 'Failed to generate Excel workbook.';
+      res.status(500).json({ error: message });
     }
   });
 

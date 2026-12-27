@@ -255,7 +255,7 @@ export function ResearchTable({
                               </p>
                             )}
                             <p className="font-mono text-[#64748B]">
-                              Sheet Formula: =HYPERLINK(&quot;...&quot;, &quot;Apply Here&quot;)
+                              Excel Column J: Clickable hyperlink (&quot;Apply Here&quot;)
                             </p>
                           </div>
                         </div>

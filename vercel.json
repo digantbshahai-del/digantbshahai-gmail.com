@@ -7,7 +7,7 @@
     "api/research/search.ts": {
       "maxDuration": 60
     },
-    "api/research/export-sheet.ts": {
+    "api/research/export-excel.ts": {
       "maxDuration": 30
     }
   },
