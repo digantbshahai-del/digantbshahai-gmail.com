@@ -171,6 +171,12 @@ export default function App() {
       });
       const data = await res.json();
       if (!res.ok) {
+        if (res.status === 429 || data.rateLimited) {
+          throw new Error(
+            data.error ||
+              'Search quota reached (429). Please check your billing plan in Settings > Secrets, or wait briefly and retry.'
+          );
+        }
         throw new Error(data.error || 'Live search failed. Please try again.');
       }
       const payload = data as ResearchResponse;
@@ -637,9 +643,29 @@ export default function App() {
             {searchError && (
               <div
                 role="alert"
-                className="px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md"
+                className="px-4 py-3.5 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
-                {searchError}
+                <div className="space-y-0.5">
+                  <p className="font-medium">Unable to complete live search</p>
+                  <p className="text-xs text-[#991B1B]/90 leading-relaxed">{searchError}</p>
+                </div>
+                <div className="flex items-center gap-3 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleRunSearch}
+                    disabled={isSearching}
+                    className="px-3 py-1.5 text-xs font-semibold text-[#991B1B] bg-white border border-[#FCA5A5] rounded hover:bg-[#FEE2E2] transition-colors whitespace-nowrap"
+                  >
+                    Retry search
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsAddRoleOpen(true)}
+                    className="text-xs font-medium text-[#991B1B] underline whitespace-nowrap"
+                  >
+                    Add role manually
+                  </button>
+                </div>
               </div>
             )}
 

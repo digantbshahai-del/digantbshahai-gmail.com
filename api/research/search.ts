@@ -24,8 +24,9 @@ export default async function handler(req: ApiReq, res: ApiRes) {
     });
     res.status(200).json(payload);
   } catch (err) {
-    const status = (err as Error & { status?: number }).status || 500;
-    const message = err instanceof Error ? err.message : 'Unexpected server error during research search.';
-    res.status(status).json({ error: message });
+    const typed = err as Error & { status?: number; rateLimited?: boolean };
+    const status = typed.status || 500;
+    const message = typed.message || 'Unexpected server error during research search.';
+    res.status(status).json({ error: message, rateLimited: Boolean(typed.rateLimited) });
   }
 }
