@@ -105,6 +105,42 @@ function downloadCsv(roles: FinanceRole[], title: string) {
   URL.revokeObjectURL(url);
 }
 
+const LOCAL_SHEETS_STORAGE_KEY = 'finexec_mumbai_saved_sheets';
+
+function loadLocalSheets(): SavedSheet[] {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_SHEETS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as SavedSheet[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveLocalSheet(sheet: SavedSheet): SavedSheet[] {
+  const existing = loadLocalSheets().filter((s) => s.id !== sheet.id);
+  const next = [sheet, ...existing].slice(0, 50);
+  try {
+    window.localStorage.setItem(LOCAL_SHEETS_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Ignore storage quota errors
+  }
+  return next;
+}
+
+function mergeSheets(driveFiles: SavedSheet[], localFiles: SavedSheet[]): SavedSheet[] {
+  const map = new Map<string, SavedSheet>();
+  for (const s of [...driveFiles, ...localFiles]) {
+    if (s.id && !map.has(s.id)) {
+      map.set(s.id, s);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    (b.modifiedTime || b.createdTime || '').localeCompare(a.modifiedTime || a.createdTime || '')
+  );
+}
+
 export default function App() {
   const [isCheckingAuth, setIsCheckingAuth] = useState(true);
   const [needsAuth, setNeedsAuth] = useState(true);
@@ -140,11 +176,16 @@ export default function App() {
   const [isExportModalOpen, setIsExportModalOpen] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
   const [exportError, setExportError] = useState<string | null>(null);
+  const [exportActivationUrl, setExportActivationUrl] = useState<string | null>(null);
   const [lastExport, setLastExport] = useState<ExportSheetResponse | null>(null);
 
-  const [savedSheets, setSavedSheets] = useState<SavedSheet[]>([]);
+  const [savedSheets, setSavedSheets] = useState<SavedSheet[]>(() => loadLocalSheets());
   const [isLoadingSheets, setIsLoadingSheets] = useState(false);
   const [sheetsError, setSheetsError] = useState<string | null>(null);
+  const [driveNotice, setDriveNotice] = useState<{
+    message: string;
+    activationUrl?: string;
+  } | null>(null);
 
   const [isAddRoleOpen, setIsAddRoleOpen] = useState(false);
 
@@ -171,6 +212,8 @@ export default function App() {
   const fetchSavedSheets = useCallback(async (accessToken: string) => {
     setIsLoadingSheets(true);
     setSheetsError(null);
+    setDriveNotice(null);
+    const localFiles = loadLocalSheets();
     try {
       const res = await fetch('/api/research/sheets', {
         headers: { Authorization: `Bearer ${accessToken}` },
@@ -185,8 +228,20 @@ export default function App() {
       if (!res.ok) {
         throw new Error(data.error || 'Could not load saved spreadsheets.');
       }
-      setSavedSheets(Array.isArray(data.files) ? data.files : []);
+      if (data.serviceDisabled) {
+        setSavedSheets(localFiles);
+        setDriveNotice({
+          message:
+            data.warning ||
+            'Google Drive sync is disabled for this Cloud project. Sheets created on this device still appear below.',
+          activationUrl: data.activationUrl,
+        });
+        return;
+      }
+      const driveFiles = Array.isArray(data.files) ? (data.files as SavedSheet[]) : [];
+      setSavedSheets(mergeSheets(driveFiles, localFiles));
     } catch (err) {
+      setSavedSheets(localFiles);
       setSheetsError(err instanceof Error ? err.message : 'Could not load saved spreadsheets.');
     } finally {
       setIsLoadingSheets(false);
@@ -219,8 +274,9 @@ export default function App() {
     setUser(null);
     setToken(null);
     setNeedsAuth(true);
-    setSavedSheets([]);
     setLastExport(null);
+    setDriveNotice(null);
+    setSheetsError(null);
   };
 
   const handleRunSearch = async () => {
@@ -267,6 +323,7 @@ export default function App() {
     }
     setIsExporting(true);
     setExportError(null);
+    setExportActivationUrl(null);
     try {
       const res = await fetch('/api/research/export-sheet', {
         method: 'POST',
@@ -288,12 +345,29 @@ export default function App() {
       }
       const data = await res.json();
       if (!res.ok) {
+        if (data.activationUrl) {
+          setExportActivationUrl(data.activationUrl);
+        }
         throw new Error(data.error || 'Failed to create Google Sheet.');
       }
-      setLastExport(data as ExportSheetResponse);
+      const exported = data as ExportSheetResponse;
+      setLastExport(exported);
+      const nowIso = new Date().toISOString();
+      const updatedLocal = saveLocalSheet({
+        id: exported.spreadsheetId,
+        name: exported.title,
+        webViewLink: exported.spreadsheetUrl,
+        createdTime: nowIso,
+        modifiedTime: nowIso,
+      });
+      setSavedSheets((prev) => mergeSheets(prev, updatedLocal));
       setIsExportModalOpen(false);
-      fetchSavedSheets(token);
+      // Only refresh from Drive if Drive API was not already known to be disabled
+      if (!driveNotice) {
+        fetchSavedSheets(token);
+      }
     } catch (err) {
+      setIsExportModalOpen(false);
       setExportError(err instanceof Error ? err.message : 'Failed to create Google Sheet.');
     } finally {
       setIsExporting(false);
@@ -558,9 +632,20 @@ export default function App() {
         {exportError && (
           <div
             role="alert"
-            className="px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md"
+            className="px-4 py-3 text-sm text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-3"
           >
-            {exportError}
+            <span>{exportError}</span>
+            {exportActivationUrl && (
+              <a
+                href={exportActivationUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#991B1B] underline whitespace-nowrap shrink-0"
+              >
+                <span>Enable in Google Cloud</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </a>
+            )}
           </div>
         )}
 
@@ -884,6 +969,23 @@ export default function App() {
                 <span>Refresh</span>
               </button>
             </div>
+
+            {driveNotice && (
+              <div className="m-5 px-4 py-3 text-xs text-[#92400E] bg-[#FFFBEB] border border-[#FDE68A] rounded flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span>{driveNotice.message}</span>
+                {driveNotice.activationUrl && (
+                  <a
+                    href={driveNotice.activationUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 font-semibold text-[#92400E] underline whitespace-nowrap shrink-0"
+                  >
+                    <span>Enable Google Drive API</span>
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                )}
+              </div>
+            )}
 
             {sheetsError && (
               <div className="m-5 px-4 py-3 text-xs text-[#991B1B] bg-[#FEF2F2] border border-[#FECACA] rounded">
